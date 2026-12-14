@@ -282,6 +282,57 @@ def run_for_client(client, months=MONTHS):
     except Exception as e:
         print(f"    (sin conversiones por día: {e})")
 
+    # ── Consulta 6: COMPRAS con detalle (nº pedido/reserva, importe, qué se compró) → ga4_purchases ──
+    # Solo clientes con ecommerce (evento purchase con transaction_id). Refresco completo por cliente.
+    try:
+        req6 = RunReportRequest(
+            property=property_id, date_ranges=date_range,
+            dimensions=[Dimension(name='date'), Dimension(name='transactionId'), Dimension(name='sessionDefaultChannelGroup')],
+            metrics=[Metric(name='ecommercePurchases'), Metric(name='purchaseRevenue'), Metric(name='itemsPurchased')],
+            limit=10000,
+        )
+        resp6 = ga.run_report(req6)
+        purchases = {}
+        for row in resp6.rows:
+            draw = row.dimension_values[0].value
+            tid = (row.dimension_values[1].value or '').strip()[:120]
+            if len(draw) < 8 or not tid or tid == '(not set)':
+                continue
+            ch = row.dimension_values[2].value
+            p = purchases.setdefault(tid, {'date': draw[:4] + '-' + draw[4:6] + '-' + draw[6:8],
+                                           'channel_raw': ch, 'revenue': 0.0, 'qty': 0.0, 'items': []})
+            p['revenue'] += _num(row.metric_values[1].value)
+            p['qty'] += _num(row.metric_values[2].value)
+        if purchases:
+            # Productos de cada compra (nombre, unidades, importe de la línea)
+            req7 = RunReportRequest(
+                property=property_id, date_ranges=date_range,
+                dimensions=[Dimension(name='transactionId'), Dimension(name='itemName')],
+                metrics=[Metric(name='itemsPurchased'), Metric(name='itemRevenue')],
+                limit=10000,
+            )
+            for row in ga.run_report(req7).rows:
+                tid = (row.dimension_values[0].value or '').strip()[:120]
+                if tid in purchases:
+                    purchases[tid]['items'].append({'name': (row.dimension_values[1].value or '')[:120],
+                                                    'qty': round(_num(row.metric_values[0].value), 2),
+                                                    'revenue': round(_num(row.metric_values[1].value), 2)})
+        db.execute("DELETE FROM ga4_purchases WHERE client_id = ?", [client['id']])
+        if purchases:
+            prow = []
+            for tid, p in purchases.items():
+                chan = 'organic' if is_organic(p['channel_raw']) else ('paid' if is_paid(p['channel_raw']) else 'other')
+                items = sorted(p['items'], key=lambda x: -x['revenue'])
+                prow.append([client['id'], p['date'], tid, chan, p['channel_raw'][:80], round(p['revenue'], 2),
+                             round(p['qty'], 2), json.dumps(items, ensure_ascii=False)])
+            db.execute_many("""INSERT INTO ga4_purchases (client_id, date, transaction_id, channel, channel_raw, revenue, items_qty, items_json)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                ON DUPLICATE KEY UPDATE date=VALUES(date), channel=VALUES(channel), channel_raw=VALUES(channel_raw),
+                  revenue=VALUES(revenue), items_qty=VALUES(items_qty), items_json=VALUES(items_json)""", prow)
+            print(f"    compras: {len(prow)} con detalle")
+    except Exception as e:
+        print(f"    (sin detalle de compras: {e})")
+
     last = sorted(monthly.keys())[-1]
     print(f"  ✓ {client['name']}: {len(rows)} meses · último {last} = {monthly[last]['sessions']} sesiones")
     save_run(client['id'], 'success', {'property': prop, 'months': months},
