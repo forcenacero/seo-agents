@@ -24,7 +24,7 @@ from dotenv import load_dotenv
 from google.oauth2 import service_account
 from google.analytics.data_v1beta import BetaAnalyticsDataClient
 from google.analytics.data_v1beta.types import (
-    DateRange, Dimension, Metric, RunReportRequest,
+    DateRange, Dimension, Metric, RunReportRequest, FilterExpression, Filter,
 )
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -332,6 +332,32 @@ def run_for_client(client, months=MONTHS):
             print(f"    compras: {len(prow)} con detalle")
     except Exception as e:
         print(f"    (sin detalle de compras: {e})")
+
+    # ── Consulta 7: embudo traído por GOOGLE ADS (sesiones google / cpc) por mes → ga4_ads_events_monthly ──
+    # Lo que aportan los anuncios aunque no cierren compra: fichas vistas, motor de reservas, carritos, leads…
+    try:
+        req8 = RunReportRequest(
+            property=property_id, date_ranges=date_range,
+            dimensions=[Dimension(name='yearMonth'), Dimension(name='eventName')],
+            metrics=[Metric(name='eventCount'), Metric(name='totalUsers')],
+            dimension_filter=FilterExpression(filter=Filter(
+                field_name='sessionSourceMedium', string_filter=Filter.StringFilter(value='google / cpc'))),
+            limit=10000,
+        )
+        skip = {'page_view', 'user_engagement', 'session_start', 'first_visit', 'scroll'}
+        erows = []
+        for row in ga.run_report(req8).rows:
+            m = ym(row.dimension_values[0].value)
+            ev = (row.dimension_values[1].value or '')[:120]
+            if m not in monthly or not ev or ev in skip:
+                continue
+            erows.append([client['id'], m, ev, int(_num(row.metric_values[0].value)), int(_num(row.metric_values[1].value))])
+        db.execute("DELETE FROM ga4_ads_events_monthly WHERE client_id = ?", [client['id']])
+        if erows:
+            db.execute_many("""INSERT INTO ga4_ads_events_monthly (client_id, month, event_name, events, users)
+                VALUES (?, ?, ?, ?, ?) ON DUPLICATE KEY UPDATE events=VALUES(events), users=VALUES(users)""", erows)
+    except Exception as e:
+        print(f"    (sin embudo de Ads: {e})")
 
     last = sorted(monthly.keys())[-1]
     print(f"  ✓ {client['name']}: {len(rows)} meses · último {last} = {monthly[last]['sessions']} sesiones")
